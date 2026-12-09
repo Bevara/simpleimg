@@ -153,6 +153,16 @@ static int decode_pcx(const unsigned char *data, size_t size,
 		return SIMPLEIMG_ERR_VARIANT;
 	line_bytes = bytes_per_line * planes;
 
+	/* bytes_per_line and the image width come from independent header fields.
+	 * The pixel loops below index the scanline buffer by the width (line[x],
+	 * line[k*bytes_per_line + x], or pl[x >> 3] for 1bpp), so a scanline that
+	 * is too short for the declared width reads past the allocation. Reject it. */
+	{
+		unsigned int need = (bpp == 1) ? (w + 7u) / 8u : w;
+		if (bytes_per_line < need)
+			return SIMPLEIMG_ERR_BITSTREAM;
+	}
+
 	/* The 256-colour palette, when there is one, is the last 769 bytes of the
 	 * file behind a 0x0C marker. */
 	if (bpp == 8 && planes == 1 && size >= 769 && data[size - 769] == 0x0C)
