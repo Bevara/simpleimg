@@ -1,6 +1,6 @@
 /*
- *  Decoders for five simple bitmap formats: PCX, TGA, SGI/RGB, PNM
- *  (PBM/PGM/PPM) and XBM.
+ *  Decoders for eleven simple bitmap formats: PCX, TGA, SGI/RGB, PNM
+ *  (PBM/PGM/PPM, and PAM), XBM, XPM, XWD, Sun Raster, WBMP and Radiance HDR.
  *
  *  These are the only formats in this tree with no third-party decoder behind
  *  them. Each is a header plus either raw samples or a byte-oriented run-length
@@ -25,7 +25,12 @@ typedef enum
 	SIMPLEIMG_TGA,
 	SIMPLEIMG_SGI,
 	SIMPLEIMG_PNM,
-	SIMPLEIMG_XBM
+	SIMPLEIMG_XBM,
+	SIMPLEIMG_XPM,
+	SIMPLEIMG_XWD,
+	SIMPLEIMG_SUN,
+	SIMPLEIMG_WBMP,
+	SIMPLEIMG_HDR
 } SimpleImgFormat;
 
 /* On success returns 0, stores a malloc()'d RGB buffer in *out (released with
@@ -43,5 +48,6 @@ int simpleimg_format_from_ext(const char *ext, SimpleImgFormat *format);
 #define SIMPLEIMG_ERR_MEMORY     -1
 #define SIMPLEIMG_ERR_BITSTREAM  -2   /* truncated, or not the format claimed */
 #define SIMPLEIMG_ERR_VARIANT    -3   /* a variant of the format not handled here */
+#define SIMPLEIMG_ERR_COLOUR     -4   /* XPM: a colour name not in the X11 table */
 
 #endif

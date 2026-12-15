@@ -1,11 +1,11 @@
 {
     "name": "simpleimg",
-    "version": "1.0.2",
-    "description": "Simple bitmap decoder (PCX, TGA, SGI, PNM, XBM)",
+    "version": "1.0.3",
+    "description": "Simple bitmap decoder (PCX, TGA, SGI, PNM, PAM, XBM, XPM, XWD, Sun Raster, WBMP, Radiance HDR)",
     "filters": [
         "simpleimgdec"
     ],
-    "help": "This filter decodes PCX, Truevision TGA, SGI/RGB, PNM (PBM/PGM/PPM) and X11 XBM images.",
+    "help": "This filter decodes PCX, Truevision TGA, SGI/RGB, PNM (PBM/PGM/PPM), PAM, X11 XBM, XPM and XWD, Sun Raster, WBMP and Radiance HDR images.",
     "support": [
         "image"
     ],
@@ -23,7 +23,20 @@
         "ppm": "img",
         "pgm": "img",
         "pbm": "img",
-        "xbm": "img"
+        "xbm": "img",
+        "pam": "img",
+        "xpm": "img",
+        "xwd": "img",
+        "ras": "img",
+        "sun": "img",
+        "rs": "img",
+        "im1": "img",
+        "im8": "img",
+        "im24": "img",
+        "im32": "img",
+        "wbmp": "img",
+        "hdr": "img",
+        "rgbe": "img"
     },
     "using": [
         "mm_solver_minimal_1.0.1",
@@ -39,7 +52,7 @@
     ],
     "patents": {
         "status": "royalty-free",
-        "note": "PCX, TGA, SGI, PNM, XBM",
-        "checked": "2026-10-16"
+        "note": "PCX, TGA, SGI, PNM, PAM, XBM, XPM, XWD, Sun Raster, WBMP, Radiance HDR",
+        "checked": "2026-12-14"
     }
 }

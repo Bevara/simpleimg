@@ -1,11 +1,13 @@
 /*
- *  Decoders for PCX, TGA, SGI/RGB, PNM and XBM - see simpleimg.h.
+ *  Decoders for PCX, TGA, SGI/RGB, PNM/PAM, XBM, XPM, XWD, Sun Raster, WBMP
+ *  and Radiance HDR - see simpleimg.h.
  *
- *  Deliberately dependency-free: <stdlib.h> and <string.h> only, so the same
- *  sources can be compiled natively and checked against an independent reader
- *  before being built as a side module.
+ *  Deliberately dependency-free: the C library only (<math.h> for Radiance
+ *  HDR), so the same sources can be compiled natively and checked against an
+ *  independent reader before being built as a side module.
  */
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -53,7 +55,8 @@ int simpleimg_format_from_ext(const char *ext, SimpleImgFormat *format)
 		*format = SIMPLEIMG_SGI;
 		return 1;
 	}
-	if (ext_is(ext, "pnm") || ext_is(ext, "ppm") || ext_is(ext, "pgm") || ext_is(ext, "pbm"))
+	if (ext_is(ext, "pnm") || ext_is(ext, "ppm") || ext_is(ext, "pgm") || ext_is(ext, "pbm") ||
+	    ext_is(ext, "pam"))
 	{
 		*format = SIMPLEIMG_PNM;
 		return 1;
@@ -61,6 +64,32 @@ int simpleimg_format_from_ext(const char *ext, SimpleImgFormat *format)
 	if (ext_is(ext, "xbm"))
 	{
 		*format = SIMPLEIMG_XBM;
+		return 1;
+	}
+	if (ext_is(ext, "xpm"))
+	{
+		*format = SIMPLEIMG_XPM;
+		return 1;
+	}
+	if (ext_is(ext, "xwd"))
+	{
+		*format = SIMPLEIMG_XWD;
+		return 1;
+	}
+	if (ext_is(ext, "ras") || ext_is(ext, "sun") || ext_is(ext, "rs") || ext_is(ext, "im1") ||
+	    ext_is(ext, "im8") || ext_is(ext, "im24") || ext_is(ext, "im32"))
+	{
+		*format = SIMPLEIMG_SUN;
+		return 1;
+	}
+	if (ext_is(ext, "wbmp"))
+	{
+		*format = SIMPLEIMG_WBMP;
+		return 1;
+	}
+	if (ext_is(ext, "hdr") || ext_is(ext, "rgbe"))
+	{
+		*format = SIMPLEIMG_HDR;
 		return 1;
 	}
 	return 0;
@@ -598,6 +627,93 @@ static int pnm_next_int(const unsigned char *data, size_t size, size_t *pos, uns
 	return SIMPLEIMG_OK;
 }
 
+/* PAM (P7): a header of "KEYWORD value" lines up to ENDHDR, then binary
+ * tuples. DEPTH says how many samples a tuple has: 1 (grey or black and
+ * white), 2 (the same plus alpha), 3 (RGB) or 4 (RGB plus alpha). Alpha is
+ * dropped, as everywhere in this file. Unlike PBM, a BLACKANDWHITE sample of
+ * 1 is white: PAM samples are intensities. */
+static int decode_pam(const unsigned char *data, size_t size,
+                      unsigned char **out, unsigned int *width, unsigned int *height)
+{
+	unsigned long w = 0, h = 0, depth = 0, maxval = 0;
+	unsigned char *rgb = NULL;
+	size_t pos = 2, bps, need, x, y;
+	int err, ended = 0;
+
+	while (pos < size && !ended)
+	{
+		size_t line = pos, end = pos;
+		while (end < size && data[end] != '\n')
+			end++;
+		pos = end < size ? end + 1 : end;
+		while (line < end && pnm_is_space(data[line]))
+			line++;
+		if (line >= end || data[line] == '#')
+			continue;
+#define PAM_KEY(k) (end - line >= sizeof(k) - 1 && !memcmp(data + line, k, sizeof(k) - 1) && \
+                    (end - line == sizeof(k) - 1 || pnm_is_space(data[line + sizeof(k) - 1])))
+		if (PAM_KEY("ENDHDR"))
+			ended = 1;
+		else if (PAM_KEY("TUPLTYPE"))
+			continue; /* DEPTH is what decides the layout */
+		else
+		{
+			unsigned long *field = NULL;
+			size_t vpos;
+			unsigned long v;
+			if (PAM_KEY("WIDTH"))
+				field = &w, vpos = line + 5;
+			else if (PAM_KEY("HEIGHT"))
+				field = &h, vpos = line + 6;
+			else if (PAM_KEY("DEPTH"))
+				field = &depth, vpos = line + 5;
+			else if (PAM_KEY("MAXVAL"))
+				field = &maxval, vpos = line + 6;
+			else
+				return SIMPLEIMG_ERR_BITSTREAM;
+			if (pnm_next_int(data, end, &vpos, &v) != SIMPLEIMG_OK)
+				return SIMPLEIMG_ERR_BITSTREAM;
+			*field = v;
+		}
+#undef PAM_KEY
+	}
+	if (!ended || !maxval || maxval > 65535)
+		return SIMPLEIMG_ERR_BITSTREAM;
+	if (depth < 1 || depth > 4)
+		return SIMPLEIMG_ERR_VARIANT;
+
+	err = alloc_rgb((unsigned int)w, (unsigned int)h, &rgb);
+	if (err != SIMPLEIMG_OK)
+		return err;
+	bps = maxval > 255 ? 2 : 1;
+	need = (size_t)w * h * depth * bps;
+	if (pos + need > size)
+	{
+		free(rgb);
+		return SIMPLEIMG_ERR_BITSTREAM;
+	}
+	for (y = 0; y < h; y++)
+		for (x = 0; x < w; x++)
+		{
+			const unsigned char *t = data + pos + ((size_t)y * w + x) * depth * bps;
+			unsigned char *dst = rgb + ((size_t)y * w + x) * 3;
+			unsigned int k, colour = depth >= 3 ? 3 : 1;
+			for (k = 0; k < 3; k++)
+			{
+				const unsigned char *smp = t + (colour == 3 ? k : 0) * bps;
+				unsigned long raw = bps == 2 ? ((unsigned long)smp[0] << 8 | smp[1]) : smp[0];
+				if (raw > maxval)
+					raw = maxval;
+				dst[k] = (unsigned char)(maxval == 255 ? raw : (raw * 255 + maxval / 2) / maxval);
+			}
+		}
+
+	*out = rgb;
+	*width = (unsigned int)w;
+	*height = (unsigned int)h;
+	return SIMPLEIMG_OK;
+}
+
 static int decode_pnm(const unsigned char *data, size_t size,
                       unsigned char **out, unsigned int *width, unsigned int *height)
 {
@@ -607,6 +723,8 @@ static int decode_pnm(const unsigned char *data, size_t size,
 	size_t pos = 2;
 	int err;
 
+	if (size >= 3 && data[0] == 'P' && data[1] == '7')
+		return decode_pam(data, size, out, width, height);
 	if (size < 3 || data[0] != 'P' || data[1] < '1' || data[1] > '6')
 		return SIMPLEIMG_ERR_BITSTREAM;
 	type = data[1] - '0';
@@ -871,6 +989,896 @@ fail:
 }
 
 /* ------------------------------------------------------------------------- */
+/* XPM (X11 pixmap, version 3)                                               */
+/* ------------------------------------------------------------------------- */
+
+#include "xpm_colors.h"
+
+/* The next C string literal of the file, from *pos: its bounds in *s and *len. */
+static int xpm_next_string(const unsigned char *data, size_t size, size_t *pos,
+                           const unsigned char **s, size_t *len)
+{
+	size_t p = *pos, start;
+	while (p < size && data[p] != '"')
+	{
+		/* skip comments, which may contain quotes */
+		if (data[p] == '/' && p + 1 < size && data[p + 1] == '*')
+		{
+			p += 2;
+			while (p + 1 < size && !(data[p] == '*' && data[p + 1] == '/'))
+				p++;
+			p += 2;
+			continue;
+		}
+		p++;
+	}
+	if (p >= size)
+		return SIMPLEIMG_ERR_BITSTREAM;
+	start = ++p;
+	while (p < size && data[p] != '"')
+		p++;
+	if (p >= size)
+		return SIMPLEIMG_ERR_BITSTREAM;
+	*s = data + start;
+	*len = p - start;
+	*pos = p + 1;
+	return SIMPLEIMG_OK;
+}
+
+static int hexval(unsigned char c)
+{
+	if (c >= '0' && c <= '9')
+		return c - '0';
+	c = (unsigned char)ascii_tolower(c);
+	if (c >= 'a' && c <= 'f')
+		return c - 'a' + 10;
+	return -1;
+}
+
+/* A colour value: #RGB, #RRGGBB, #RRRGGGBBB or #RRRRGGGGBBBB, "None" (shown
+ * black, alpha being dropped), or an X11 colour name. As X11's XParseColor
+ * reads them, the hex digits are the most significant bits of each channel:
+ * #F00 is 0xF0 red, not 0xFF. Names are matched as X11 matches them, without
+ * regard to case or spaces ("light blue" is LightBlue), and "grey" is
+ * "gray". */
+static int xpm_parse_colour(const unsigned char *v, size_t len, unsigned int *rgb)
+{
+	if (len >= 1 && v[0] == '#')
+	{
+		size_t digits = len - 1, per, k, i;
+		unsigned int out = 0;
+		if (digits == 0 || digits % 3 || digits > 12)
+			return SIMPLEIMG_ERR_BITSTREAM;
+		per = digits / 3;
+		for (k = 0; k < 3; k++)
+		{
+			unsigned int c = 0;
+			for (i = 0; i < per; i++)
+			{
+				int d = hexval(v[1 + k * per + i]);
+				if (d < 0)
+					return SIMPLEIMG_ERR_BITSTREAM;
+				c = c * 16 + (unsigned int)d;
+			}
+			/* the top 8 bits of a 4 * per bit value */
+			if (per == 1)
+				c <<= 4;
+			else
+				c >>= 4 * (per - 2);
+			out = out << 8 | (c & 0xFF);
+		}
+		*rgb = out;
+		return SIMPLEIMG_OK;
+	}
+	if (len == 4 && ascii_tolower(v[0]) == 'n' && ascii_tolower(v[1]) == 'o' &&
+	    ascii_tolower(v[2]) == 'n' && ascii_tolower(v[3]) == 'e')
+	{
+		*rgb = 0;
+		return SIMPLEIMG_OK;
+	}
+	{
+		char name[64];
+		size_t i, n = 0;
+		int lo = 0, hi = (int)(sizeof(xpm_colors) / sizeof(xpm_colors[0])) - 1;
+		for (i = 0; i < len; i++)
+		{
+			if (v[i] == ' ' || v[i] == '\t')
+				continue;
+			if (n + 1 >= sizeof(name))
+				return SIMPLEIMG_ERR_COLOUR;
+			name[n++] = (char)ascii_tolower(v[i]);
+		}
+		for (i = 0; i + 4 <= n; i++)
+			if (!memcmp(name + i, "grey", 4))
+				name[i + 2] = 'a';
+		v = (const unsigned char *)name;
+		len = n;
+		while (lo <= hi)
+		{
+			int mid = (lo + hi) / 2, cmp = 0;
+			const char *n = xpm_colors[mid].name;
+			size_t i;
+			for (i = 0; i < len && n[i]; i++)
+			{
+				cmp = ascii_tolower(v[i]) - ascii_tolower((unsigned char)n[i]);
+				if (cmp)
+					break;
+			}
+			if (!cmp)
+				cmp = (i < len) ? 1 : (n[i] ? -1 : 0);
+			if (!cmp)
+			{
+				*rgb = xpm_colors[mid].rgb;
+				return SIMPLEIMG_OK;
+			}
+			if (cmp < 0)
+				hi = mid - 1;
+			else
+				lo = mid + 1;
+		}
+	}
+	return SIMPLEIMG_ERR_COLOUR;
+}
+
+/* Finds the value of one key ("c", "g", "g4", "m" or "s") in a colour line:
+ * the tokens after the pixel characters alternate key and value, and a value
+ * may hold spaces ("light blue"), so it runs to the next known key. */
+static int xpm_key_value(const unsigned char *s, size_t len, const char *key,
+                         const unsigned char **v, size_t *vlen)
+{
+	static const char *keys[] = {"c", "g", "g4", "m", "s"};
+	size_t p = 0, klen = strlen(key);
+	while (p < len)
+	{
+		size_t ts, te, k;
+		while (p < len && (s[p] == ' ' || s[p] == '\t'))
+			p++;
+		ts = p;
+		while (p < len && s[p] != ' ' && s[p] != '\t')
+			p++;
+		te = p;
+		if (te == ts)
+			break;
+		for (k = 0; k < sizeof(keys) / sizeof(keys[0]); k++)
+			if (te - ts == strlen(keys[k]) && !memcmp(s + ts, keys[k], te - ts))
+				break;
+		if (k == sizeof(keys) / sizeof(keys[0]))
+			continue; /* part of a previous value */
+		{
+			/* the value: tokens up to the next key */
+			size_t vs, ve, q = p;
+			while (q < len && (s[q] == ' ' || s[q] == '\t'))
+				q++;
+			vs = ve = q;
+			while (q < len)
+			{
+				size_t a, b, j, is_key = 0;
+				while (q < len && (s[q] == ' ' || s[q] == '\t'))
+					q++;
+				a = q;
+				while (q < len && s[q] != ' ' && s[q] != '\t')
+					q++;
+				b = q;
+				if (a == b)
+					break;
+				for (j = 0; j < sizeof(keys) / sizeof(keys[0]); j++)
+					if (b - a == strlen(keys[j]) && !memcmp(s + a, keys[j], b - a))
+						is_key = 1;
+				if (is_key)
+				{
+					q = a;
+					break;
+				}
+				ve = b;
+			}
+			if (te - ts == klen && !memcmp(s + ts, key, klen) && ve > vs)
+			{
+				*v = s + vs;
+				*vlen = ve - vs;
+				return 1;
+			}
+			p = q;
+		}
+	}
+	return 0;
+}
+
+static int decode_xpm(const unsigned char *data, size_t size,
+                      unsigned char **out, unsigned int *width, unsigned int *height)
+{
+	const unsigned char *s;
+	size_t len, pos = 0, i, x, y;
+	unsigned long w, h, ncolors, cpp;
+	unsigned char *rgb = NULL;
+	unsigned int *colours = NULL;
+	unsigned char *codes = NULL; /* ncolors * cpp characters */
+	int err;
+
+	if (size < 9 || memcmp(data, "/* XPM */", 9) != 0)
+		return SIMPLEIMG_ERR_BITSTREAM;
+	/* skip to the array, past the C declaration's own "char *name[]" */
+	for (; pos < size && data[pos] != '{'; pos++)
+		;
+	if ((err = xpm_next_string(data, size, &pos, &s, &len)) != SIMPLEIMG_OK)
+		return err;
+	{
+		size_t p = 0;
+		unsigned long *f[4] = {&w, &h, &ncolors, &cpp};
+		int k;
+		for (k = 0; k < 4; k++)
+			if (pnm_next_int(s, len, &p, f[k]) != SIMPLEIMG_OK)
+				return SIMPLEIMG_ERR_BITSTREAM;
+	}
+	if (!ncolors || ncolors > 1u << 20 || !cpp || cpp > 8)
+		return SIMPLEIMG_ERR_BITSTREAM;
+
+	colours = (unsigned int *)malloc(ncolors * sizeof(unsigned int));
+	codes = (unsigned char *)malloc(ncolors * cpp);
+	if (!colours || !codes)
+	{
+		err = SIMPLEIMG_ERR_MEMORY;
+		goto fail;
+	}
+	for (i = 0; i < ncolors; i++)
+	{
+		const unsigned char *v;
+		size_t vlen;
+		if ((err = xpm_next_string(data, size, &pos, &s, &len)) != SIMPLEIMG_OK)
+			goto fail;
+		if (len < cpp)
+		{
+			err = SIMPLEIMG_ERR_BITSTREAM;
+			goto fail;
+		}
+		memcpy(codes + i * cpp, s, cpp);
+		/* the colour visual first, then the greyscale ones, then mono */
+		if (!xpm_key_value(s + cpp, len - cpp, "c", &v, &vlen) &&
+		    !xpm_key_value(s + cpp, len - cpp, "g", &v, &vlen) &&
+		    !xpm_key_value(s + cpp, len - cpp, "g4", &v, &vlen) &&
+		    !xpm_key_value(s + cpp, len - cpp, "m", &v, &vlen))
+		{
+			err = SIMPLEIMG_ERR_BITSTREAM;
+			goto fail;
+		}
+		if ((err = xpm_parse_colour(v, vlen, &colours[i])) != SIMPLEIMG_OK)
+			goto fail;
+	}
+
+	err = alloc_rgb((unsigned int)w, (unsigned int)h, &rgb);
+	if (err != SIMPLEIMG_OK)
+		goto fail;
+	{
+		/* one character per pixel: a direct table; longer codes: a search */
+		int direct[256];
+		if (cpp == 1)
+		{
+			for (i = 0; i < 256; i++)
+				direct[i] = -1;
+			for (i = 0; i < ncolors; i++)
+				direct[codes[i]] = (int)i;
+		}
+		for (y = 0; y < h; y++)
+		{
+			unsigned char *row = rgb + y * w * 3;
+			if ((err = xpm_next_string(data, size, &pos, &s, &len)) != SIMPLEIMG_OK)
+				goto fail;
+			if (len < w * cpp)
+			{
+				err = SIMPLEIMG_ERR_BITSTREAM;
+				goto fail;
+			}
+			for (x = 0; x < w; x++)
+			{
+				long idx = -1;
+				if (cpp == 1)
+					idx = direct[s[x]];
+				else
+				{
+					for (i = 0; i < ncolors; i++)
+						if (!memcmp(codes + i * cpp, s + x * cpp, cpp))
+						{
+							idx = (long)i;
+							break;
+						}
+				}
+				if (idx < 0)
+				{
+					err = SIMPLEIMG_ERR_BITSTREAM;
+					goto fail;
+				}
+				row[x * 3] = (unsigned char)(colours[idx] >> 16);
+				row[x * 3 + 1] = (unsigned char)(colours[idx] >> 8);
+				row[x * 3 + 2] = (unsigned char)colours[idx];
+			}
+		}
+	}
+	free(colours);
+	free(codes);
+	*out = rgb;
+	*width = (unsigned int)w;
+	*height = (unsigned int)h;
+	return SIMPLEIMG_OK;
+
+fail:
+	free(colours);
+	free(codes);
+	free(rgb);
+	return err;
+}
+
+/* ------------------------------------------------------------------------- */
+/* XWD (X Window Dump, version 7)                                            */
+/* ------------------------------------------------------------------------- */
+
+static unsigned long rd32(const unsigned char *p, int be)
+{
+	return be ? be32(p) : ((unsigned long)p[3] << 24) | ((unsigned long)p[2] << 16) |
+	                          ((unsigned long)p[1] << 8) | p[0];
+}
+
+/* Scales the bits a mask selects to 8 bits, by repeating them - 5 bits abcde
+ * become abcdeabc - so that both ends of the range map to 0 and 255. Wider
+ * fields keep their top 8 bits. */
+static unsigned char mask_to8(unsigned long pixel, unsigned long mask)
+{
+	unsigned long v, acc;
+	unsigned int n = 0, total;
+	if (!mask)
+		return 0;
+	while (!(mask & 1))
+	{
+		mask >>= 1;
+		pixel >>= 1;
+	}
+	v = pixel & mask;
+	while (mask)
+	{
+		n++;
+		mask >>= 1;
+	}
+	if (n >= 8)
+		return (unsigned char)(v >> (n - 8));
+	for (acc = v, total = n; total < 8; total += n)
+		acc = (acc << n) | v;
+	return (unsigned char)(acc >> (total - 8));
+}
+
+static int decode_xwd(const unsigned char *data, size_t size,
+                      unsigned char **out, unsigned int *width, unsigned int *height)
+{
+	unsigned long header_size, format, depth, w, h, byte_order, bit_order, bpp, bpl, vclass;
+	unsigned long rmask, gmask, bmask, ncolors;
+	unsigned char *rgb = NULL;
+	unsigned int cmap[256];
+	size_t pos, x, y;
+	int be, err;
+
+	if (size < 100)
+		return SIMPLEIMG_ERR_BITSTREAM;
+	/* The header is in the byte order of the machine that wrote it; the
+	 * version field, always 7, tells which. */
+	if (be32(data + 4) == 7)
+		be = 1;
+	else if (rd32(data + 4, 0) == 7)
+		be = 0;
+	else
+		return SIMPLEIMG_ERR_BITSTREAM;
+	header_size = rd32(data, be);
+	format = rd32(data + 8, be);
+	depth = rd32(data + 12, be);
+	w = rd32(data + 16, be);
+	h = rd32(data + 20, be);
+	byte_order = rd32(data + 28, be);
+	bit_order = rd32(data + 36, be);
+	bpp = rd32(data + 44, be);
+	bpl = rd32(data + 48, be);
+	vclass = rd32(data + 52, be);
+	rmask = rd32(data + 56, be);
+	gmask = rd32(data + 60, be);
+	bmask = rd32(data + 64, be);
+	ncolors = rd32(data + 76, be);
+
+	if (header_size < 100 || header_size > size)
+		return SIMPLEIMG_ERR_BITSTREAM;
+	/* ZPixmap only; XYBitmap/XYPixmap store bit planes one after the other */
+	if (format != 2)
+		return SIMPLEIMG_ERR_VARIANT;
+	if (bpp != 1 && bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32)
+		return SIMPLEIMG_ERR_VARIANT;
+	if (bpl < (w * bpp + 7) / 8 || ncolors > 65536)
+		return SIMPLEIMG_ERR_BITSTREAM;
+
+	/* The colour map: 12-byte entries (pixel, red, green, blue as 16 bits,
+	 * flags, pad), in the header's byte order. */
+	pos = header_size;
+	if (pos + ncolors * 12 > size)
+		return SIMPLEIMG_ERR_BITSTREAM;
+	memset(cmap, 0, sizeof(cmap));
+	for (x = 0; x < 256; x++)
+		cmap[x] = (unsigned int)(x * 0x010101); /* grey ramp when there is none */
+	for (x = 0; x < ncolors; x++)
+	{
+		const unsigned char *e = data + pos + x * 12;
+		unsigned long px = rd32(e, be);
+		unsigned int r = be ? e[4] : e[5], g = be ? e[6] : e[7], b = be ? e[8] : e[9];
+		if (px < 256)
+			cmap[px] = (r << 16) | (g << 8) | b;
+	}
+	pos += ncolors * 12;
+	if (pos + bpl * h > size)
+		return SIMPLEIMG_ERR_BITSTREAM;
+
+	err = alloc_rgb((unsigned int)w, (unsigned int)h, &rgb);
+	if (err != SIMPLEIMG_OK)
+		return err;
+	for (y = 0; y < h; y++)
+	{
+		const unsigned char *line = data + pos + y * bpl;
+		unsigned char *row = rgb + y * w * 3;
+		for (x = 0; x < w; x++)
+		{
+			unsigned long px = 0;
+			unsigned int c;
+			size_t k, nb = bpp / 8;
+			if (bpp == 1)
+			{
+				unsigned int bit = bit_order ? 7 - (x & 7) : (x & 7);
+				px = (line[x >> 3] >> bit) & 1;
+			}
+			else
+				for (k = 0; k < nb; k++)
+					px |= (unsigned long)line[x * nb + k] << (8 * (byte_order ? nb - 1 - k : k));
+
+			if (vclass >= 4)
+			{
+				/* TrueColor and DirectColor: the masks give the channels */
+				row[x * 3] = mask_to8(px, rmask);
+				row[x * 3 + 1] = mask_to8(px, gmask);
+				row[x * 3 + 2] = mask_to8(px, bmask);
+				continue;
+			}
+			if (bpp == 1 && !ncolors)
+			{
+				/* a bilevel StaticGray dump without a colour map: a set bit is
+				 * black, as ffmpeg (the only other reader at hand, which also
+				 * writes such files) reads it */
+				c = px ? 0 : 0xFFFFFF;
+			}
+			else if (bpp <= 8)
+				c = cmap[px];
+			else
+			{
+				free(rgb);
+				return SIMPLEIMG_ERR_VARIANT;
+			}
+			row[x * 3] = (unsigned char)(c >> 16);
+			row[x * 3 + 1] = (unsigned char)(c >> 8);
+			row[x * 3 + 2] = (unsigned char)c;
+		}
+	}
+	(void)depth;
+	*out = rgb;
+	*width = (unsigned int)w;
+	*height = (unsigned int)h;
+	return SIMPLEIMG_OK;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Sun Raster                                                                */
+/* ------------------------------------------------------------------------- */
+
+static int decode_sun(const unsigned char *data, size_t size,
+                      unsigned char **out, unsigned int *width, unsigned int *height)
+{
+	unsigned long w, h, depth, type, maptype, maplength;
+	unsigned char *rgb = NULL, *pixels = NULL;
+	const unsigned char *map, *src;
+	size_t stride, need, pos, x, y, ncol = 0;
+	int err;
+
+	if (size < 32 || be32(data) != 0x59A66A95uL)
+		return SIMPLEIMG_ERR_BITSTREAM;
+	w = be32(data + 4);
+	h = be32(data + 8);
+	depth = be32(data + 12);
+	type = be32(data + 20);
+	maptype = be32(data + 24);
+	maplength = be32(data + 28);
+	/* 0 old, 1 standard, 2 byte-encoded (RLE), 3 RGB instead of BGR */
+	if (type > 3 || (depth != 1 && depth != 8 && depth != 24 && depth != 32))
+		return SIMPLEIMG_ERR_VARIANT;
+	if (maptype > 1 || (maptype == 1 && (maplength % 3 || maplength > 768)))
+		return SIMPLEIMG_ERR_VARIANT;
+	if (32 + maplength > size)
+		return SIMPLEIMG_ERR_BITSTREAM;
+	map = data + 32;
+	if (maptype == 1)
+		ncol = maplength / 3; /* all the reds, then all the greens, then the blues */
+	pos = 32 + maplength;
+
+	err = alloc_rgb((unsigned int)w, (unsigned int)h, &rgb);
+	if (err != SIMPLEIMG_OK)
+		return err;
+	/* rows are padded to 16 bits */
+	stride = (((size_t)w * depth + 15) / 16) * 2;
+	need = stride * h;
+	if (type == 2)
+	{
+		/* 0x80 escapes a run: 0x80 0x00 is one 0x80 byte, 0x80 n v is n + 1 v */
+		size_t done = 0;
+		pixels = (unsigned char *)malloc(need);
+		if (!pixels)
+		{
+			free(rgb);
+			return SIMPLEIMG_ERR_MEMORY;
+		}
+		while (done < need && pos < size)
+		{
+			unsigned char b = data[pos++];
+			if (b != 0x80)
+				pixels[done++] = b;
+			else
+			{
+				size_t n;
+				if (pos >= size)
+					break;
+				n = data[pos++];
+				if (n == 0)
+					pixels[done++] = 0x80;
+				else
+				{
+					if (pos >= size)
+						break;
+					for (n = n + 1; n && done < need; n--)
+						pixels[done++] = data[pos];
+					pos++;
+				}
+			}
+		}
+		if (done < need)
+		{
+			free(pixels);
+			free(rgb);
+			return SIMPLEIMG_ERR_BITSTREAM;
+		}
+		src = pixels;
+	}
+	else
+	{
+		if (pos + need > size)
+		{
+			free(rgb);
+			return SIMPLEIMG_ERR_BITSTREAM;
+		}
+		src = data + pos;
+	}
+
+	for (y = 0; y < h; y++)
+	{
+		const unsigned char *line = src + y * stride;
+		unsigned char *row = rgb + y * w * 3;
+		for (x = 0; x < w; x++)
+		{
+			unsigned char *d = row + x * 3;
+			if (depth == 1 || depth == 8)
+			{
+				unsigned int v = depth == 1 ? (line[x >> 3] >> (7 - (x & 7))) & 1 : line[x];
+				if (ncol)
+				{
+					if (v >= ncol)
+						v = (unsigned int)ncol - 1;
+					d[0] = map[v];
+					d[1] = map[ncol + v];
+					d[2] = map[2 * ncol + v];
+				}
+				else if (depth == 1)
+					/* no colour map: a set bit is black */
+					d[0] = d[1] = d[2] = v ? 0 : 255;
+				else
+					d[0] = d[1] = d[2] = (unsigned char)v;
+			}
+			else
+			{
+				/* 24 bits: B G R, or R G B for type 3; 32 bits: a pad byte first */
+				const unsigned char *p = line + x * (depth / 8) + (depth == 32 ? 1 : 0);
+				if (type == 3)
+					d[0] = p[0], d[1] = p[1], d[2] = p[2];
+				else
+					d[0] = p[2], d[1] = p[1], d[2] = p[0];
+				if (ncol)
+				{
+					/* a colour map on true colour maps each channel */
+					d[0] = map[d[0] < ncol ? d[0] : ncol - 1];
+					d[1] = map[ncol + (d[1] < ncol ? d[1] : ncol - 1)];
+					d[2] = map[2 * ncol + (d[2] < ncol ? d[2] : ncol - 1)];
+				}
+			}
+		}
+	}
+	free(pixels);
+	*out = rgb;
+	*width = (unsigned int)w;
+	*height = (unsigned int)h;
+	return SIMPLEIMG_OK;
+}
+
+/* ------------------------------------------------------------------------- */
+/* WBMP (Wireless Bitmap, type 0)                                            */
+/* ------------------------------------------------------------------------- */
+
+/* A WAP multi-byte integer: 7 bits per byte, high bit set on all but the last. */
+static int wbmp_mbi(const unsigned char *data, size_t size, size_t *pos, unsigned long *v)
+{
+	unsigned long r = 0;
+	int n = 0;
+	while (*pos < size && n < 5)
+	{
+		unsigned char b = data[(*pos)++];
+		r = (r << 7) | (b & 0x7F);
+		n++;
+		if (!(b & 0x80))
+		{
+			*v = r;
+			return SIMPLEIMG_OK;
+		}
+	}
+	return SIMPLEIMG_ERR_BITSTREAM;
+}
+
+static int decode_wbmp(const unsigned char *data, size_t size,
+                       unsigned char **out, unsigned int *width, unsigned int *height)
+{
+	unsigned long type, fixed, w, h;
+	unsigned char *rgb = NULL;
+	size_t pos = 0, stride, x, y;
+	int err;
+
+	if (wbmp_mbi(data, size, &pos, &type) != SIMPLEIMG_OK || pos >= size)
+		return SIMPLEIMG_ERR_BITSTREAM;
+	if (type != 0)
+		return SIMPLEIMG_ERR_VARIANT;
+	fixed = data[pos++];
+	/* extension headers, when bit 7 of the fixed header is set */
+	if (fixed & 0x80)
+		return SIMPLEIMG_ERR_VARIANT;
+	if (wbmp_mbi(data, size, &pos, &w) != SIMPLEIMG_OK || wbmp_mbi(data, size, &pos, &h) != SIMPLEIMG_OK)
+		return SIMPLEIMG_ERR_BITSTREAM;
+	stride = (w + 7) / 8;
+	if (pos + stride * h > size)
+		return SIMPLEIMG_ERR_BITSTREAM;
+	err = alloc_rgb((unsigned int)w, (unsigned int)h, &rgb);
+	if (err != SIMPLEIMG_OK)
+		return err;
+	for (y = 0; y < h; y++)
+	{
+		const unsigned char *line = data + pos + y * stride;
+		unsigned char *row = rgb + y * w * 3;
+		for (x = 0; x < w; x++)
+		{
+			/* a set bit is white */
+			unsigned char v = (line[x >> 3] & (0x80 >> (x & 7))) ? 255 : 0;
+			row[x * 3] = row[x * 3 + 1] = row[x * 3 + 2] = v;
+		}
+	}
+	*out = rgb;
+	*width = (unsigned int)w;
+	*height = (unsigned int)h;
+	return SIMPLEIMG_OK;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Radiance HDR (RGBE)                                                       */
+/* ------------------------------------------------------------------------- */
+
+/* One RGBE scanline of n pixels into dst (4 bytes a pixel), in any of the
+ * three encodings: the "new" run-length scheme (2, 2, then the width, then
+ * each component run-length coded on its own), the old one (1, 1, 1, n
+ * repeats the previous pixel n times, shifted by 8 for consecutive repeats),
+ * and plain pixels. */
+static int hdr_scanline(const unsigned char *data, size_t size, size_t *pos, unsigned char *dst, size_t n)
+{
+	size_t p = *pos, i, k;
+	if (n >= 8 && n < 32768 && p + 4 <= size && data[p] == 2 && data[p + 1] == 2 && !(data[p + 2] & 0x80))
+	{
+		if (((size_t)data[p + 2] << 8 | data[p + 3]) != n)
+			return SIMPLEIMG_ERR_BITSTREAM;
+		p += 4;
+		for (k = 0; k < 4; k++)
+		{
+			i = 0;
+			while (i < n)
+			{
+				unsigned int c;
+				if (p >= size)
+					return SIMPLEIMG_ERR_BITSTREAM;
+				c = data[p++];
+				if (c > 128)
+				{
+					c -= 128;
+					if (p >= size || c > n - i)
+						return SIMPLEIMG_ERR_BITSTREAM;
+					for (; c; c--)
+						dst[4 * i++ + k] = data[p];
+					p++;
+				}
+				else
+				{
+					if (!c || c > n - i || p + c > size)
+						return SIMPLEIMG_ERR_BITSTREAM;
+					for (; c; c--)
+						dst[4 * i++ + k] = data[p++];
+				}
+			}
+		}
+		*pos = p;
+		return SIMPLEIMG_OK;
+	}
+	{
+		unsigned int shift = 0;
+		i = 0;
+		while (i < n)
+		{
+			if (p + 4 > size)
+				return SIMPLEIMG_ERR_BITSTREAM;
+			if (data[p] == 1 && data[p + 1] == 1 && data[p + 2] == 1)
+			{
+				size_t count = (size_t)data[p + 3] << shift;
+				if (!i || count > n - i)
+					return SIMPLEIMG_ERR_BITSTREAM;
+				for (; count; count--, i++)
+					memcpy(dst + 4 * i, dst + 4 * (i - 1), 4);
+				shift += 8;
+			}
+			else
+			{
+				memcpy(dst + 4 * i++, data + p, 4);
+				shift = 0;
+			}
+			p += 4;
+		}
+	}
+	*pos = p;
+	return SIMPLEIMG_OK;
+}
+
+static unsigned char linear_to_srgb8(double v)
+{
+	double e;
+	if (!(v > 0.0))
+		return 0;
+	if (v >= 1.0)
+		return 255;
+	e = v <= 0.0031308 ? 12.92 * v : 1.055 * pow(v, 1.0 / 2.4) - 0.055;
+	return (unsigned char)(e * 255.0 + 0.5);
+}
+
+/* The header: "#?RADIANCE" (or "#?RGBE"), variable lines up to an empty
+ * one, then the resolution string, which says how scanlines map to the
+ * picture: "-Y h +X w" is the usual top-to-bottom, left-to-right; the first
+ * axis is the scanline order, so "+X w -Y h" stores columns.
+ *
+ * Shown as an image viewer does at exposure 0, like the OpenEXR filter:
+ * linear values clamped to [0, 1], then the sRGB curve. A component m with
+ * exponent e is m * 2^(e - 136), as in Greg Ward's rgbe.c and the readers
+ * that follow it (ffmpeg, stb_image); Radiance itself adds half a step to m.
+ * EXPOSURE lines are ignored. XYZE files are refused. */
+static int decode_hdr(const unsigned char *data, size_t size,
+                      unsigned char **out, unsigned int *width, unsigned int *height)
+{
+	size_t pos = 0, n1, n2, s, i;
+	unsigned long v1 = 0, v2 = 0;
+	char a1, a2, s1, s2;
+	unsigned int w, h;
+	unsigned char *rgb = NULL, *line = NULL;
+	int err;
+
+	if (!(size >= 10 && !memcmp(data, "#?RADIANCE", 10)) && !(size >= 6 && !memcmp(data, "#?RGBE", 6)))
+		return SIMPLEIMG_ERR_BITSTREAM;
+	/* variables, up to the empty line */
+	for (;;)
+	{
+		size_t start = pos;
+		while (pos < size && data[pos] != '\n')
+			pos++;
+		if (pos >= size)
+			return SIMPLEIMG_ERR_BITSTREAM;
+		if (pos - start >= 7 && !memcmp(data + start, "FORMAT=", 7))
+		{
+			static const char rgbe[] = "32-bit_rle_rgbe";
+			if (pos - start - 7 != sizeof(rgbe) - 1 || memcmp(data + start + 7, rgbe, sizeof(rgbe) - 1))
+				return SIMPLEIMG_ERR_VARIANT;
+		}
+		pos++;
+		if (pos - start == 1)
+			break;
+	}
+	/* resolution string: two (sign, axis, count) triples */
+	{
+		size_t p = pos;
+		while (p < size && data[p] == ' ')
+			p++;
+		if (p + 2 > size)
+			return SIMPLEIMG_ERR_BITSTREAM;
+		s1 = (char)data[p];
+		a1 = (char)data[p + 1];
+		p += 2;
+		if (pnm_next_int(data, size, &p, &v1) != SIMPLEIMG_OK)
+			return SIMPLEIMG_ERR_BITSTREAM;
+		while (p < size && data[p] == ' ')
+			p++;
+		if (p + 2 > size)
+			return SIMPLEIMG_ERR_BITSTREAM;
+		s2 = (char)data[p];
+		a2 = (char)data[p + 1];
+		p += 2;
+		if (pnm_next_int(data, size, &p, &v2) != SIMPLEIMG_OK)
+			return SIMPLEIMG_ERR_BITSTREAM;
+		while (p < size && data[p] != '\n')
+			p++;
+		pos = p + 1;
+	}
+	if ((s1 != '+' && s1 != '-') || (s2 != '+' && s2 != '-') ||
+	    !((a1 == 'Y' && a2 == 'X') || (a1 == 'X' && a2 == 'Y')))
+		return SIMPLEIMG_ERR_BITSTREAM;
+	n1 = v1;
+	n2 = v2;
+	w = (unsigned int)(a1 == 'Y' ? v2 : v1);
+	h = (unsigned int)(a1 == 'Y' ? v1 : v2);
+
+	err = alloc_rgb(w, h, &rgb);
+	if (err != SIMPLEIMG_OK)
+		return err;
+	line = (unsigned char *)malloc(n2 * 4);
+	if (!line)
+	{
+		free(rgb);
+		return SIMPLEIMG_ERR_MEMORY;
+	}
+	for (s = 0; s < n1; s++)
+	{
+		if ((err = hdr_scanline(data, size, &pos, line, n2)) != SIMPLEIMG_OK)
+		{
+			free(line);
+			free(rgb);
+			return err;
+		}
+		for (i = 0; i < n2; i++)
+		{
+			size_t x, y;
+			const unsigned char *e = line + 4 * i;
+			unsigned char *d;
+			double f;
+			/* "-Y" runs from the top, "+X" from the left */
+			if (a1 == 'Y')
+			{
+				y = s1 == '-' ? s : h - 1 - s;
+				x = s2 == '+' ? i : w - 1 - i;
+			}
+			else
+			{
+				x = s1 == '+' ? s : w - 1 - s;
+				y = s2 == '-' ? i : h - 1 - i;
+			}
+			d = rgb + (y * w + x) * 3;
+			if (!e[3])
+			{
+				d[0] = d[1] = d[2] = 0;
+				continue;
+			}
+			f = ldexp(1.0, (int)e[3] - 136);
+			d[0] = linear_to_srgb8(e[0] * f);
+			d[1] = linear_to_srgb8(e[1] * f);
+			d[2] = linear_to_srgb8(e[2] * f);
+		}
+	}
+	free(line);
+	*out = rgb;
+	*width = w;
+	*height = h;
+	return SIMPLEIMG_OK;
+}
+
+/* ------------------------------------------------------------------------- */
 
 int simpleimg_decode(SimpleImgFormat format, const unsigned char *data, size_t size,
                      unsigned char **out, unsigned int *width, unsigned int *height)
@@ -890,6 +1898,16 @@ int simpleimg_decode(SimpleImgFormat format, const unsigned char *data, size_t s
 		return decode_pnm(data, size, out, width, height);
 	case SIMPLEIMG_XBM:
 		return decode_xbm(data, size, out, width, height);
+	case SIMPLEIMG_XPM:
+		return decode_xpm(data, size, out, width, height);
+	case SIMPLEIMG_XWD:
+		return decode_xwd(data, size, out, width, height);
+	case SIMPLEIMG_SUN:
+		return decode_sun(data, size, out, width, height);
+	case SIMPLEIMG_WBMP:
+		return decode_wbmp(data, size, out, width, height);
+	case SIMPLEIMG_HDR:
+		return decode_hdr(data, size, out, width, height);
 	}
 	return SIMPLEIMG_ERR_VARIANT;
 }
