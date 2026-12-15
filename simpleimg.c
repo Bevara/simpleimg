@@ -1,9 +1,9 @@
 /*
- *  Decoders for PCX, TGA, SGI/RGB, PNM/PAM, XBM, XPM, XWD, Sun Raster, WBMP
- *  and Radiance HDR - see simpleimg.h.
+ *  Decoders for PCX, TGA, SGI/RGB, PNM/PAM, XBM, XPM, XWD, Sun Raster, WBMP,
+ *  Radiance HDR and FITS - see simpleimg.h.
  *
  *  Deliberately dependency-free: the C library only (<math.h> for Radiance
- *  HDR), so the same sources can be compiled natively and checked against an
+ *  HDR and FITS), so the same sources can be compiled natively and checked against an
  *  independent reader before being built as a side module.
  */
 
@@ -90,6 +90,11 @@ int simpleimg_format_from_ext(const char *ext, SimpleImgFormat *format)
 	if (ext_is(ext, "hdr") || ext_is(ext, "rgbe"))
 	{
 		*format = SIMPLEIMG_HDR;
+		return 1;
+	}
+	if (ext_is(ext, "fits") || ext_is(ext, "fit") || ext_is(ext, "fts"))
+	{
+		*format = SIMPLEIMG_FITS;
 		return 1;
 	}
 	return 0;
@@ -1879,6 +1884,214 @@ static int decode_hdr(const unsigned char *data, size_t size,
 }
 
 /* ------------------------------------------------------------------------- */
+/* FITS (Flexible Image Transport System), primary image                     */
+/* ------------------------------------------------------------------------- */
+
+/* One header value: the text after "= " in an 80-column card, up to a '/'
+ * comment. Numbers only; FITS writes them as Fortran does, so 1.0D3 is read
+ * as 1.0E3. */
+static int fits_card_number(const unsigned char *card, double *v)
+{
+	char buf[72];
+	size_t i, n = 0;
+	char *end;
+	if (card[8] != '=' || card[9] != ' ')
+		return 0;
+	for (i = 10; i < 80 && card[i] != '/'; i++)
+		if (card[i] != ' ' && n + 1 < sizeof(buf))
+			buf[n++] = (char)(card[i] == 'D' || card[i] == 'd' ? 'E' : card[i]);
+	buf[n] = 0;
+	if (!n)
+		return 0;
+	*v = strtod(buf, &end);
+	return *end == 0;
+}
+
+static int fits_key_is(const unsigned char *card, const char *key)
+{
+	size_t n = strlen(key), i;
+	if (memcmp(card, key, n))
+		return 0;
+	for (i = n; i < 8; i++)
+		if (card[i] != ' ')
+			return 0;
+	return 1;
+}
+
+/* The sample at index i, as a physical value (BZERO + BSCALE * raw), or NaN
+ * for BLANK and for floating-point NaN. */
+static double fits_sample(const unsigned char *p, int bitpix, size_t i, double bscale, double bzero,
+                          int has_blank, long long blank)
+{
+	long long raw;
+	switch (bitpix)
+	{
+	case 8:
+		raw = p[i];
+		break;
+	case 16:
+		raw = (short)(p[2 * i] << 8 | p[2 * i + 1]);
+		break;
+	case 32:
+		raw = (int)be32(p + 4 * i);
+		break;
+	case 64:
+		raw = (long long)((unsigned long long)be32(p + 8 * i) << 32 | be32(p + 8 * i + 4));
+		break;
+	case -32:
+	{
+		unsigned long b = be32(p + 4 * i);
+		float f;
+		unsigned int u = (unsigned int)b;
+		memcpy(&f, &u, 4);
+		return bzero + bscale * f;
+	}
+	default: /* -64 */
+	{
+		unsigned long long b = (unsigned long long)be32(p + 8 * i) << 32 | be32(p + 8 * i + 4);
+		double d;
+		memcpy(&d, &b, 8);
+		return bzero + bscale * d;
+	}
+	}
+	if (has_blank && raw == blank)
+		return NAN;
+	return bzero + bscale * (double)raw;
+}
+
+/* A primary image of 2 dimensions, or 3 where the third is 3 or 4 colour
+ * planes (red, green, blue, alpha), the layout ffmpeg reads and writes. FITS
+ * stores the bottom row first.
+ *
+ * FITS samples are measurements, not intensities, so there is no single
+ * right rendering. Greyscale images are stretched linearly from the lowest
+ * to the highest value - DATAMIN and DATAMAX when the header gives them, the
+ * extremes of the data otherwise - which is what ffmpeg does and the default
+ * of SAOImage DS9. BLANK and NaN samples are black. Colour planes are taken
+ * as they are, 0 to 255 for 8 bits and 0 to 65535 for 16 bits, since that is
+ * what a colour FITS file written from a picture holds. Further dimensions
+ * (a cube's other planes) are ignored, as are extensions after the primary
+ * image. */
+static int decode_fits(const unsigned char *data, size_t size,
+                       unsigned char **out, unsigned int *width, unsigned int *height)
+{
+	double bitpix = 0, naxis = -1, n1 = 0, n2 = 0, n3 = 1, bscale = 1, bzero = 0, blank = 0;
+	double dmin = 0, dmax = 0, lo, hi, v;
+	int has_blank = 0, has_min = 0, has_max = 0, ended = 0, colour, bp;
+	size_t pos, w, h, planes, x, y, k, bytes, npx;
+	unsigned char *rgb = NULL;
+	const unsigned char *px;
+	int err;
+
+	if (size < 2880 || memcmp(data, "SIMPLE  =", 9) != 0)
+		return SIMPLEIMG_ERR_BITSTREAM;
+	for (pos = 0; pos + 80 <= size && !ended; pos += 80)
+	{
+		const unsigned char *c = data + pos;
+		if (fits_key_is(c, "END"))
+			ended = 1;
+		else if (fits_key_is(c, "BITPIX"))
+			fits_card_number(c, &bitpix);
+		else if (fits_key_is(c, "NAXIS"))
+			fits_card_number(c, &naxis);
+		else if (fits_key_is(c, "NAXIS1"))
+			fits_card_number(c, &n1);
+		else if (fits_key_is(c, "NAXIS2"))
+			fits_card_number(c, &n2);
+		else if (fits_key_is(c, "NAXIS3"))
+			fits_card_number(c, &n3);
+		else if (fits_key_is(c, "BSCALE"))
+			fits_card_number(c, &bscale);
+		else if (fits_key_is(c, "BZERO"))
+			fits_card_number(c, &bzero);
+		else if (fits_key_is(c, "BLANK"))
+			has_blank = fits_card_number(c, &blank);
+		else if (fits_key_is(c, "DATAMIN"))
+			has_min = fits_card_number(c, &dmin);
+		else if (fits_key_is(c, "DATAMAX"))
+			has_max = fits_card_number(c, &dmax);
+	}
+	if (!ended)
+		return SIMPLEIMG_ERR_BITSTREAM;
+	/* the data starts on the next 2880-byte record */
+	pos = (pos + 2879) / 2880 * 2880;
+	bp = (int)bitpix;
+	if (bp != 8 && bp != 16 && bp != 32 && bp != 64 && bp != -32 && bp != -64)
+		return SIMPLEIMG_ERR_BITSTREAM;
+	if (naxis < 2)
+		return SIMPLEIMG_ERR_VARIANT; /* no image in the primary HDU */
+	if (n1 < 1 || n2 < 1 || n1 > 65535 || n2 > 65535 || n3 < 1)
+		return SIMPLEIMG_ERR_BITSTREAM;
+	w = (size_t)n1;
+	h = (size_t)n2;
+	colour = naxis == 3 && (n3 == 3 || n3 == 4) && (bp == 8 || bp == 16);
+	planes = colour ? 3 : 1;
+	bytes = (size_t)(bp < 0 ? -bp : bp) / 8;
+	npx = w * h;
+	if (pos > size || (size - pos) / bytes / planes < npx)
+		return SIMPLEIMG_ERR_BITSTREAM;
+	px = data + pos;
+
+	err = alloc_rgb((unsigned int)w, (unsigned int)h, &rgb);
+	if (err != SIMPLEIMG_OK)
+		return err;
+
+	if (colour)
+	{
+		double full = bp == 8 ? 255.0 : 65535.0;
+		for (k = 0; k < 3; k++)
+			for (y = 0; y < h; y++)
+				for (x = 0; x < w; x++)
+				{
+					v = fits_sample(px, bp, k * npx + y * w + x, bscale, bzero, has_blank, (long long)blank);
+					v = v != v ? 0 : floor(v * 255.0 / full + 0.5);
+					rgb[((h - 1 - y) * w + x) * 3 + k] = (unsigned char)(v < 0 ? 0 : v > 255 ? 255 : v);
+				}
+	}
+	else
+	{
+		if (has_min && has_max && dmax > dmin)
+		{
+			lo = dmin;
+			hi = dmax;
+		}
+		else
+		{
+			lo = HUGE_VAL;
+			hi = -HUGE_VAL;
+			for (k = 0; k < npx; k++)
+			{
+				v = fits_sample(px, bp, k, bscale, bzero, has_blank, (long long)blank);
+				if (v != v || v == HUGE_VAL || v == -HUGE_VAL)
+					continue;
+				if (v < lo)
+					lo = v;
+				if (v > hi)
+					hi = v;
+			}
+		}
+		for (y = 0; y < h; y++)
+			for (x = 0; x < w; x++)
+			{
+				unsigned char *d = rgb + ((h - 1 - y) * w + x) * 3;
+				v = fits_sample(px, bp, y * w + x, bscale, bzero, has_blank, (long long)blank);
+				if (v != v || !(hi > lo))
+					v = 0; /* BLANK or NaN, or a flat image */
+				else
+				{
+					v = floor((v - lo) * 255.0 / (hi - lo) + 0.5);
+					v = v < 0 ? 0 : v > 255 ? 255 : v;
+				}
+				d[0] = d[1] = d[2] = (unsigned char)v;
+			}
+	}
+	*out = rgb;
+	*width = (unsigned int)w;
+	*height = (unsigned int)h;
+	return SIMPLEIMG_OK;
+}
+
+/* ------------------------------------------------------------------------- */
 
 int simpleimg_decode(SimpleImgFormat format, const unsigned char *data, size_t size,
                      unsigned char **out, unsigned int *width, unsigned int *height)
@@ -1908,6 +2121,8 @@ int simpleimg_decode(SimpleImgFormat format, const unsigned char *data, size_t s
 		return decode_wbmp(data, size, out, width, height);
 	case SIMPLEIMG_HDR:
 		return decode_hdr(data, size, out, width, height);
+	case SIMPLEIMG_FITS:
+		return decode_fits(data, size, out, width, height);
 	}
 	return SIMPLEIMG_ERR_VARIANT;
 }
