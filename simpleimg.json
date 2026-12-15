@@ -1,6 +1,6 @@
 {
     "name": "simpleimg",
-    "version": "1.0.3",
+    "version": "1.0.10",
     "description": "Simple bitmap decoder (PCX, TGA, SGI, PNM, PAM, XBM, XPM, XWD, Sun Raster, WBMP, Radiance HDR)",
     "filters": [
         "simpleimgdec"
