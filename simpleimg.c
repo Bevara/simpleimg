@@ -1,9 +1,9 @@
 /*
  *  Decoders for PCX, TGA, SGI/RGB, PNM/PAM, XBM, XPM, XWD, Sun Raster, WBMP,
- *  Radiance HDR and FITS - see simpleimg.h.
+ *  Radiance HDR, FITS and DPX - see simpleimg.h.
  *
  *  Deliberately dependency-free: the C library only (<math.h> for Radiance
- *  HDR and FITS), so the same sources can be compiled natively and checked against an
+ *  HDR, FITS and DPX), so the same sources can be compiled natively and checked against an
  *  independent reader before being built as a side module.
  */
 
@@ -95,6 +95,11 @@ int simpleimg_format_from_ext(const char *ext, SimpleImgFormat *format)
 	if (ext_is(ext, "fits") || ext_is(ext, "fit") || ext_is(ext, "fts"))
 	{
 		*format = SIMPLEIMG_FITS;
+		return 1;
+	}
+	if (ext_is(ext, "dpx"))
+	{
+		*format = SIMPLEIMG_DPX;
 		return 1;
 	}
 	return 0;
@@ -2092,6 +2097,304 @@ static int decode_fits(const unsigned char *data, size_t size,
 }
 
 /* ------------------------------------------------------------------------- */
+/* DPX (SMPTE ST 268)                                                        */
+/* ------------------------------------------------------------------------- */
+
+/* One image element of the file, and how its samples are laid out. The k-th
+ * sample of a line is component k % ncomp of pixel k / ncomp. */
+typedef struct
+{
+	const unsigned char *px;
+	int be;                       /* byte order of the file */
+	unsigned int bits, packing;   /* packing: 0 packed, 1 filled A, 2 filled B */
+	unsigned int ncomp;
+	int continuous;               /* 10-bit lines that do not start on a word */
+	unsigned long long stride;    /* bytes a line, padding included */
+	unsigned long long per_line;  /* samples a line */
+} DpxElement;
+
+static float dpx_float(unsigned long v)
+{
+	unsigned int bits = (unsigned int)v;
+	float f;
+	memcpy(&f, &bits, 4);
+	return f;
+}
+
+/* Sample k of line y, as a code value: 0 to 2^bits - 1, or the float itself. */
+static double dpx_sample(const DpxElement *e, size_t y, size_t k)
+{
+	const unsigned char *line = e->px + (size_t)(e->stride * y);
+	unsigned long w;
+	size_t bit;
+	unsigned int in, sh;
+
+	switch (e->bits)
+	{
+	case 8:
+		return line[k];
+	case 16:
+		return e->be ? be16(line + 2 * k) : (unsigned int)(line[2 * k] | (line[2 * k + 1] << 8));
+	case 32:
+		return dpx_float(rd32(line + 4 * k, e->be));
+	case 12:
+		if (e->packing)
+		{
+			unsigned int v = e->be ? be16(line + 2 * k) : (unsigned int)(line[2 * k] | (line[2 * k + 1] << 8));
+			return (e->packing == 1 ? v >> 4 : v) & 0xFFF;
+		}
+		break;
+	case 10:
+		if (e->packing)
+		{
+			if (e->continuous)
+			{
+				unsigned long long at = e->per_line * y + k;
+				line = e->px;
+				k = (size_t)at;
+			}
+			/* Three samples a word. The first is the highest one, except in a
+			 * one-component element, where it is the lowest: this is how files
+			 * are written, and how ffmpeg and OpenImageIO read them. */
+			sh = (unsigned int)(k % 3);
+			if (e->ncomp > 1)
+				sh = 2 - sh;
+			return (rd32(line + k / 3 * 4, e->be) >> (sh * 10 + (e->packing == 1 ? 2 : 0))) & 0x3FF;
+		}
+		break;
+	}
+	/* packed: a string of bits through 32-bit words, lowest bit first */
+	bit = k * e->bits;
+	in = (unsigned int)(bit % 32);
+	w = rd32(line + bit / 32 * 4, e->be) >> in;
+	if (in + e->bits > 32)
+		w |= rd32(line + bit / 32 * 4 + 4, e->be) << (32 - in);
+	return w & ((1UL << e->bits) - 1);
+}
+
+static unsigned char dpx_unit_to_8(double v)
+{
+	return (unsigned char)(!(v > 0.0) ? 0 : v >= 1.0 ? 255 : v * 255.0 + 0.5);
+}
+
+/* The samples are shown as they are stored, printing density and logarithmic
+ * ones included, as ffmpeg and OpenImageIO give them: the transfer field of the
+ * header is too often wrong to grade a picture from it (ffmpeg writes "linear"
+ * whatever it encodes). The exception is floating point marked linear, which
+ * gets the sRGB curve, as Radiance HDR does above. */
+static int decode_dpx(const unsigned char *data, size_t size,
+                      unsigned char **out, unsigned int *width, unsigned int *height)
+{
+	DpxElement e;
+	unsigned long offset, w, h, eol, black, white;
+	unsigned int orient, elements, desc, transfer, colour, encoding, c, dw, dh;
+	unsigned long long line_bytes, aligned, avail, need;
+	int yuv = 0, order[3] = {0, 1, 2}, full = 0, linear, err;
+	double kr = 0.2126, kb = 0.0722, max, ylo, yrange, crange;
+	unsigned char *rgb = NULL;
+	size_t x, y;
+
+	if (size < 1408)
+		return SIMPLEIMG_ERR_BITSTREAM;
+	if (memcmp(data, "SDPX", 4) == 0)
+		e.be = 1;
+	else if (memcmp(data, "XPDS", 4) == 0)
+		e.be = 0;
+	else
+		return SIMPLEIMG_ERR_BITSTREAM;
+
+#define DPX16(at) (e.be ? be16(data + (at)) : (unsigned int)(data[at] | (data[(at) + 1] << 8)))
+	orient = DPX16(768);
+	elements = DPX16(770);
+	w = rd32(data + 772, e.be);
+	h = rd32(data + 776, e.be);
+	desc = data[800];
+	transfer = data[801];
+	colour = data[802];
+	e.bits = data[803];
+	e.packing = DPX16(804);
+	encoding = DPX16(806);
+	offset = rd32(data + 808, e.be);
+	eol = rd32(data + 812, e.be);
+#undef DPX16
+	if (offset == 0 || offset == 0xFFFFFFFFUL)
+		offset = rd32(data + 4, e.be);
+	if (!w || !h || w > 65535 || h > 65535 || offset < 1408 || offset >= size)
+		return SIMPLEIMG_ERR_BITSTREAM;
+	if (encoding != 0 && encoding != 0xFFFF)
+		return SIMPLEIMG_ERR_VARIANT; /* run-length encoded */
+	if (e.packing > 2)
+		return SIMPLEIMG_ERR_VARIANT;
+	if (e.bits != 8 && e.bits != 10 && e.bits != 12 && e.bits != 16 && e.bits != 32)
+		return SIMPLEIMG_ERR_VARIANT;
+
+	switch (desc)
+	{
+	case 1: case 2: case 3:
+		/* one of red, green and blue: a colour picture in three elements, of
+		 * which showing one alone would be wrong */
+		if (elements > 1 && elements != 0xFFFF)
+			return SIMPLEIMG_ERR_VARIANT;
+		/* fall through */
+	case 4: case 6:
+		e.ncomp = 1;
+		order[1] = order[2] = 0;
+		break;
+	case 50: /* R G B */
+		e.ncomp = 3;
+		break;
+	case 51: /* R G B A */
+		e.ncomp = 4;
+		break;
+	case 52: /* A B G R */
+		e.ncomp = 4;
+		order[0] = 3;
+		order[1] = 2;
+		order[2] = 1;
+		break;
+	case 100: /* Cb Y Cr Y, two pixels */
+		e.ncomp = 2;
+		yuv = 1;
+		break;
+	case 101: /* Cb Y A Cr Y A, two pixels */
+	case 102: /* Cb Y Cr */
+		e.ncomp = 3;
+		yuv = 1;
+		break;
+	case 103: /* Cb Y Cr A */
+		e.ncomp = 4;
+		yuv = 1;
+		break;
+	default:
+		return SIMPLEIMG_ERR_VARIANT;
+	}
+	if (yuv && e.bits == 32)
+		return SIMPLEIMG_ERR_VARIANT;
+
+	/* Lines take a whole number of 32-bit words, plus the padding the header
+	 * announces. Both are given up when the file is too short for them: some
+	 * writers leave neither. */
+	e.per_line = (unsigned long long)w * e.ncomp;
+	e.continuous = 0;
+	if (e.bits == 10 && e.packing)
+		line_bytes = (e.per_line + 2) / 3 * 4;
+	else if (e.bits == 12 && e.packing)
+		line_bytes = e.per_line * 2;
+	else if (e.bits == 10 || e.bits == 12)
+		line_bytes = (e.per_line * e.bits + 31) / 32 * 4;
+	else
+		line_bytes = e.per_line * (e.bits / 8);
+	aligned = (line_bytes + 3) / 4 * 4;
+	avail = size - offset;
+	if (e.bits == 10 && e.packing &&
+	    ((offset >= 1664 && memcmp(data + 1556, "Scanity", 7) == 0) || memcmp(data + 160, "Lasergraphics Inc.", 18) == 0))
+	{
+		/* these scanners run the samples on from one line to the next */
+		e.continuous = 1;
+		e.stride = 0;
+		need = (e.per_line * h + 2) / 3 * 4;
+	}
+	else
+	{
+		e.stride = aligned;
+		if (eol && eol != 0xFFFFFFFFUL && (aligned + eol) * h <= avail)
+			e.stride += eol;
+		else if (aligned * h > avail)
+			e.stride = line_bytes;
+		need = e.stride * h;
+	}
+	if (need > avail)
+		return SIMPLEIMG_ERR_BITSTREAM;
+	e.px = data + offset;
+
+	max = e.bits == 32 ? 1.0 : (double)((1UL << e.bits) - 1);
+	linear = e.bits == 32 && transfer == 2;
+	if (yuv)
+	{
+		/* 601 when the header says so, or says nothing of a picture of that
+		 * size; 709 otherwise. Studio levels, unless the television header
+		 * gives black at 0 and white at the highest code. */
+		if ((colour >= 7 && colour <= 10) || (colour != 5 && colour != 6 && h <= 576))
+		{
+			kr = 0.299;
+			kb = 0.114;
+		}
+		if (offset >= 1968)
+		{
+			black = rd32(data + 1952, e.be);
+			white = rd32(data + 1964, e.be);
+			full = black != 0xFFFFFFFFUL && white != 0xFFFFFFFFUL &&
+			       dpx_float(black) == 0.0f && dpx_float(white) == (float)max;
+		}
+	}
+	/* studio levels: 16 to 235 for luma and 16 to 240 for chroma, on 8 bits */
+	ylo = full ? 0 : 16.0 * (double)(1UL << (e.bits - 8));
+	yrange = full ? max : 219.0 / 16.0 * ylo;
+	crange = full ? max : 224.0 / 16.0 * ylo;
+
+	/* orientations 4 to 7 store the columns of the picture as lines */
+	dw = (unsigned int)(orient >= 4 && orient <= 7 ? h : w);
+	dh = (unsigned int)(orient >= 4 && orient <= 7 ? w : h);
+	err = alloc_rgb(dw, dh, &rgb);
+	if (err != SIMPLEIMG_OK)
+		return err;
+
+	for (y = 0; y < h; y++)
+		for (x = 0; x < w; x++)
+		{
+			size_t dx = x, dy = y;
+			unsigned char *d;
+			switch (orient)
+			{
+			case 1: dx = w - 1 - x; break;
+			case 2: dy = h - 1 - y; break;
+			case 3: dx = w - 1 - x; dy = h - 1 - y; break;
+			case 4: dx = y; dy = x; break;
+			case 5: dx = h - 1 - y; dy = x; break;
+			case 6: dx = y; dy = w - 1 - x; break;
+			case 7: dx = h - 1 - y; dy = w - 1 - x; break;
+			}
+			d = rgb + (dy * dw + dx) * 3;
+			if (yuv)
+			{
+				double luma, cb, cr, mid = (double)(1UL << (e.bits - 1));
+				size_t at = x * e.ncomp;
+				luma = (dpx_sample(&e, y, at + 1) - ylo) / yrange;
+				if (desc == 100 || desc == 101)
+				{
+					/* a last column without its pair has no Cr of its own */
+					size_t pair = (x & ~(size_t)1) * e.ncomp;
+					size_t red = pair + e.ncomp;
+					cb = dpx_sample(&e, y, pair);
+					if (red >= e.per_line)
+						red = pair >= e.ncomp ? pair - e.ncomp : pair;
+					cr = red == pair ? mid : dpx_sample(&e, y, red);
+				}
+				else
+				{
+					cb = dpx_sample(&e, y, at);
+					cr = dpx_sample(&e, y, at + 2);
+				}
+				cb = (cb - mid) / crange;
+				cr = (cr - mid) / crange;
+				d[0] = dpx_unit_to_8(luma + 2 * (1 - kr) * cr);
+				d[1] = dpx_unit_to_8(luma - (2 * kb * (1 - kb) * cb + 2 * kr * (1 - kr) * cr) / (1 - kr - kb));
+				d[2] = dpx_unit_to_8(luma + 2 * (1 - kb) * cb);
+				continue;
+			}
+			for (c = 0; c < 3; c++)
+			{
+				double v = dpx_sample(&e, y, x * e.ncomp + order[c]);
+				d[c] = linear ? linear_to_srgb8(v) : dpx_unit_to_8(v / max);
+			}
+		}
+	*out = rgb;
+	*width = dw;
+	*height = dh;
+	return SIMPLEIMG_OK;
+}
+
+/* ------------------------------------------------------------------------- */
 
 int simpleimg_decode(SimpleImgFormat format, const unsigned char *data, size_t size,
                      unsigned char **out, unsigned int *width, unsigned int *height)
@@ -2123,6 +2426,8 @@ int simpleimg_decode(SimpleImgFormat format, const unsigned char *data, size_t s
 		return decode_hdr(data, size, out, width, height);
 	case SIMPLEIMG_FITS:
 		return decode_fits(data, size, out, width, height);
+	case SIMPLEIMG_DPX:
+		return decode_dpx(data, size, out, width, height);
 	}
 	return SIMPLEIMG_ERR_VARIANT;
 }

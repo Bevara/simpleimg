@@ -1,11 +1,11 @@
 {
     "name": "simpleimg",
-    "version": "1.0.11",
-    "description": "Simple bitmap decoder (PCX, TGA, SGI, PNM, PAM, XBM, XPM, XWD, Sun Raster, WBMP, Radiance HDR, FITS)",
+    "version": "1.0.12",
+    "description": "Simple bitmap decoder (PCX, TGA, SGI, PNM, PAM, XBM, XPM, XWD, Sun Raster, WBMP, Radiance HDR, FITS, DPX)",
     "filters": [
         "simpleimgdec"
     ],
-    "help": "This filter decodes PCX, Truevision TGA, SGI/RGB, PNM (PBM/PGM/PPM), PAM, X11 XBM, XPM and XWD, Sun Raster, WBMP, Radiance HDR and FITS images.",
+    "help": "This filter decodes PCX, Truevision TGA, SGI/RGB, PNM (PBM/PGM/PPM), PAM, X11 XBM, XPM and XWD, Sun Raster, WBMP, Radiance HDR, FITS and DPX images.",
     "support": [
         "image"
     ],
@@ -39,7 +39,8 @@
         "rgbe": "img",
         "fits": "img",
         "fit": "img",
-        "fts": "img"
+        "fts": "img",
+        "dpx": "img"
     },
     "using": [
         "mm_solver_minimal_1.0.1",
@@ -55,7 +56,7 @@
     ],
     "patents": {
         "status": "royalty-free",
-        "note": "PCX, TGA, SGI, PNM, PAM, XBM, XPM, XWD, Sun Raster, WBMP, Radiance HDR, FITS",
+        "note": "PCX, TGA, SGI, PNM, PAM, XBM, XPM, XWD, Sun Raster, WBMP, Radiance HDR, FITS, DPX",
         "checked": "2026-12-15"
     }
 }

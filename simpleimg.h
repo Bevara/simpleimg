@@ -1,7 +1,7 @@
 /*
- *  Decoders for twelve simple bitmap formats: PCX, TGA, SGI/RGB, PNM
- *  (PBM/PGM/PPM, and PAM), XBM, XPM, XWD, Sun Raster, WBMP, Radiance HDR and
- *  FITS.
+ *  Decoders for thirteen simple bitmap formats: PCX, TGA, SGI/RGB, PNM
+ *  (PBM/PGM/PPM, and PAM), XBM, XPM, XWD, Sun Raster, WBMP, Radiance HDR,
+ *  FITS and DPX.
  *
  *  These are the only formats in this tree with no third-party decoder behind
  *  them. Each is a header plus either raw samples or a byte-oriented run-length
@@ -32,7 +32,8 @@ typedef enum
 	SIMPLEIMG_SUN,
 	SIMPLEIMG_WBMP,
 	SIMPLEIMG_HDR,
-	SIMPLEIMG_FITS
+	SIMPLEIMG_FITS,
+	SIMPLEIMG_DPX
 } SimpleImgFormat;
 
 /* On success returns 0, stores a malloc()'d RGB buffer in *out (released with

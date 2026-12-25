@@ -167,16 +167,16 @@ static void simpleimgdec_finalize(GF_Filter *filter)
 static const GF_FilterCapability SimpleImgDecCaps[] =
 	{
 		CAP_UINT(GF_CAPS_INPUT, GF_PROP_PID_STREAM_TYPE, GF_STREAM_FILE),
-		CAP_STRING(GF_CAPS_INPUT, GF_PROP_PID_FILE_EXT, "pcx|tga|targa|icb|vda|vst|sgi|rgb|rgba|bw|int|inta|pnm|ppm|pgm|pbm|pam|xbm|xpm|xwd|ras|sun|rs|im1|im8|im24|im32|wbmp|hdr|rgbe|fits|fit|fts"),
-		CAP_STRING(GF_CAPS_INPUT, GF_PROP_PID_MIME, "image/x-pcx|image/x-targa|image/x-tga|image/sgi|image/x-sgi-rgb|image/x-portable-anymap|image/x-portable-pixmap|image/x-portable-graymap|image/x-portable-bitmap|image/x-portable-arbitrarymap|image/x-xbitmap|image/x-xpixmap|image/x-xwindowdump|image/x-sun-raster|image/vnd.wap.wbmp|image/vnd.radiance|image/x-hdr|image/fits|application/fits"),
+		CAP_STRING(GF_CAPS_INPUT, GF_PROP_PID_FILE_EXT, "pcx|tga|targa|icb|vda|vst|sgi|rgb|rgba|bw|int|inta|pnm|ppm|pgm|pbm|pam|xbm|xpm|xwd|ras|sun|rs|im1|im8|im24|im32|wbmp|hdr|rgbe|fits|fit|fts|dpx"),
+		CAP_STRING(GF_CAPS_INPUT, GF_PROP_PID_MIME, "image/x-pcx|image/x-targa|image/x-tga|image/sgi|image/x-sgi-rgb|image/x-portable-anymap|image/x-portable-pixmap|image/x-portable-graymap|image/x-portable-bitmap|image/x-portable-arbitrarymap|image/x-xbitmap|image/x-xpixmap|image/x-xwindowdump|image/x-sun-raster|image/vnd.wap.wbmp|image/vnd.radiance|image/x-hdr|image/fits|application/fits|image/dpx|image/x-dpx"),
 		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_STREAM_TYPE, GF_STREAM_VISUAL),
 		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_CODECID, GF_CODECID_RAW),
 };
 
 GF_FilterRegister SimpleImgDecoderRegister = {
 	.name = "simpleimgdec",
-	GF_FS_SET_DESCRIPTION("Simple bitmap decoder (PCX, TGA, SGI, PNM, PAM, XBM, XPM, XWD, Sun Raster, WBMP, Radiance HDR, FITS)")
-		GF_FS_SET_HELP("This filter decodes PCX, Truevision TGA, SGI/RGB, PNM (PBM/PGM/PPM), PAM, X11 XBM, XPM and XWD, Sun Raster, WBMP, Radiance HDR and FITS images. The decoders are built into the filter; these formats have no third-party library behind them. Radiance HDR is shown as an image viewer shows it at exposure 0: linear values clamped to [0, 1], then the sRGB curve. FITS greyscale is stretched linearly from the lowest to the highest value (DATAMIN and DATAMAX when given), as ffmpeg and SAOImage DS9 do by default.")
+	GF_FS_SET_DESCRIPTION("Simple bitmap decoder (PCX, TGA, SGI, PNM, PAM, XBM, XPM, XWD, Sun Raster, WBMP, Radiance HDR, FITS, DPX)")
+		GF_FS_SET_HELP("This filter decodes PCX, Truevision TGA, SGI/RGB, PNM (PBM/PGM/PPM), PAM, X11 XBM, XPM and XWD, Sun Raster, WBMP, Radiance HDR, FITS and DPX images. The decoders are built into the filter; these formats have no third-party library behind them. Radiance HDR is shown as an image viewer shows it at exposure 0: linear values clamped to [0, 1], then the sRGB curve. FITS greyscale is stretched linearly from the lowest to the highest value (DATAMIN and DATAMAX when given), as ffmpeg and SAOImage DS9 do by default. DPX samples are shown as stored, logarithmic film scans included; only floating point marked linear gets the sRGB curve.")
 			.private_size = sizeof(GF_SimpleImgDecCtx),
 	SETCAPS(SimpleImgDecCaps),
 	.configure_pid = simpleimgdec_configure_pid,

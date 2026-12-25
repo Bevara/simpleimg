@@ -1,5 +1,12 @@
 # simpleimg
-This filter decodes PCX, Truevision TGA, SGI/RGB, PNM (PBM/PGM/PPM), PAM, X11 XBM, XPM and XWD, Sun Raster, WBMP, Radiance HDR and FITS images.
+This filter decodes PCX, Truevision TGA, SGI/RGB, PNM (PBM/PGM/PPM), PAM, X11 XBM, XPM and XWD, Sun Raster, WBMP, Radiance HDR, FITS and DPX images.
+
+DPX (SMPTE ST 268) is read with 8, 10, 12 and 16-bit integer and 32-bit floating
+point samples, in greyscale, RGB, RGBA, ABGR and YCbCr (4:2:2 and 4:4:4), packed
+or filled, in both byte orders and the eight orientations. The samples are shown
+as they are stored: a logarithmic film scan looks flat, as it does in ffmpeg.
+Not read: run-length encoded files, 1 and 64-bit samples, and pictures whose
+colours are in separate elements.
 
 ## Requirements
 
