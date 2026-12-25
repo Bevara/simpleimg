@@ -1,17 +1,17 @@
 /*
- *  Decoders for thirteen simple bitmap formats: PCX, TGA, SGI/RGB, PNM
+ *  Decoders for fourteen simple bitmap formats: PCX, TGA, SGI/RGB, PNM
  *  (PBM/PGM/PPM, and PAM), XBM, XPM, XWD, Sun Raster, WBMP, Radiance HDR,
- *  FITS and DPX.
+ *  FITS, DPX and ICO (with CUR).
  *
  *  These are the only formats in this tree with no third-party decoder behind
- *  them. Each is a header plus either raw samples or a byte-oriented run-length
+ *  them, but for the PNG pictures inside an ICO file (stb_image). Each is a header plus either raw samples or a byte-oriented run-length
  *  scheme, so pulling in a library for them would cost more than it saves; the
  *  implementations live in simpleimg.c and are kept free of any GPAC or
  *  emscripten dependency so they can be compiled and tested natively.
  *
  *  Every decoder produces the same thing: a tightly packed 24-bit RGB buffer,
  *  top row first. Greyscale and bilevel sources are replicated across the three
- *  channels and alpha is dropped, because neither a GREYSCALE nor an RGBA pid
+ *  channels and alpha is dropped (an icon is laid on white instead), because neither a GREYSCALE nor an RGBA pid
  *  has an adaptation path to writegen in this build.
  */
 
@@ -33,7 +33,8 @@ typedef enum
 	SIMPLEIMG_WBMP,
 	SIMPLEIMG_HDR,
 	SIMPLEIMG_FITS,
-	SIMPLEIMG_DPX
+	SIMPLEIMG_DPX,
+	SIMPLEIMG_ICO
 } SimpleImgFormat;
 
 /* On success returns 0, stores a malloc()'d RGB buffer in *out (released with

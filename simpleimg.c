@@ -102,6 +102,11 @@ int simpleimg_format_from_ext(const char *ext, SimpleImgFormat *format)
 		*format = SIMPLEIMG_DPX;
 		return 1;
 	}
+	if (ext_is(ext, "ico") || ext_is(ext, "cur"))
+	{
+		*format = SIMPLEIMG_ICO;
+		return 1;
+	}
 	return 0;
 }
 
@@ -2395,6 +2400,243 @@ static int decode_dpx(const unsigned char *data, size_t size,
 }
 
 /* ------------------------------------------------------------------------- */
+/* ICO and CUR (Windows icons and cursors)                                   */
+/* ------------------------------------------------------------------------- */
+
+#define STB_IMAGE_IMPLEMENTATION
+#define STB_IMAGE_STATIC
+#define STBI_ONLY_PNG
+#define STBI_NO_STDIO
+#define STBI_NO_FAILURE_STRINGS
+#define STBI_MAX_DIMENSIONS 8192
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-function"
+#endif
+#include "stb/stb_image.h"
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+
+static unsigned int ico_u16(const unsigned char *p) { return p[0] | p[1] << 8; }
+static unsigned int ico_u32(const unsigned char *p) { return ico_u16(p) | ico_u16(p + 2) << 16; }
+
+typedef struct
+{
+	unsigned int w, h, bits, head; /* head: size of the header, 0 for PNG */
+	const unsigned char *data;
+	size_t size;
+} IcoPicture;
+
+/* What the picture itself says: the directory of a cursor has other things in
+ * the place of the depth, and many files are wrong about the size. */
+static int ico_look(IcoPicture *p)
+{
+	static const unsigned char png[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+	const unsigned char *d = p->data;
+	if (p->size >= 33 && !memcmp(d, png, 8))
+	{
+		static const unsigned char channels[7] = {1, 0, 3, 1, 2, 0, 4};
+		p->w = (unsigned int)d[16] << 24 | d[17] << 16 | d[18] << 8 | d[19];
+		p->h = (unsigned int)d[20] << 24 | d[21] << 16 | d[22] << 8 | d[23];
+		p->bits = d[25] < 7 ? d[24] * channels[d[25]] : 0;
+		p->head = 0;
+		return p->w && p->h && p->w <= 8192 && p->h <= 8192;
+	}
+	if (p->size < 12)
+		return 0;
+	p->head = ico_u32(d);
+	if (p->head == 12)
+	{
+		p->w = ico_u16(d + 4);
+		p->h = ico_u16(d + 6) / 2;
+		p->bits = ico_u16(d + 10);
+	}
+	else if (p->head >= 40 && p->head <= p->size)
+	{
+		p->w = ico_u32(d + 4);
+		p->h = ico_u32(d + 8);
+		if (p->h > 0x7FFFFFFF)
+			return 0;
+		p->h /= 2; /* with the mask below */
+		p->bits = ico_u16(d + 14);
+	}
+	else
+		return 0;
+	return p->w && p->h && p->w <= 8192 && p->h <= 8192;
+}
+
+static unsigned char on_white(unsigned int c, unsigned int alpha)
+{
+	return (unsigned char)((c * alpha + 255 * (255 - alpha) + 127) / 255);
+}
+
+static int ico_dib(const IcoPicture *p, unsigned char **out)
+{
+	const unsigned char *d = p->data, *colours = d + p->head, *pixels, *mask;
+	const unsigned int entry = p->head == 12 ? 3 : 4, compression = p->head == 12 ? 0 : ico_u32(d + 16);
+	const size_t row = ((size_t)p->w * p->bits + 31) / 32 * 4, mask_row = ((size_t)p->w + 31) / 32 * 4;
+	size_t used = p->head, left;
+	unsigned int count = 0, x, y;
+	int has_alpha = 0, rc;
+
+	if (p->bits != 1 && p->bits != 4 && p->bits != 8 && p->bits != 16 && p->bits != 24 && p->bits != 32)
+		return SIMPLEIMG_ERR_VARIANT;
+	if (compression == 3 && p->bits == 32)
+	{
+		/* the usual order, said the long way */
+		if (p->head == 40)
+			used += 12;
+		if (p->size < 52 || ico_u32(d + 40) != 0xFF0000 || ico_u32(d + 44) != 0xFF00 || ico_u32(d + 48) != 0xFF)
+			return SIMPLEIMG_ERR_VARIANT;
+	}
+	else if (compression)
+		return SIMPLEIMG_ERR_VARIANT;
+	if (p->bits <= 8)
+	{
+		count = p->head == 12 ? 0 : ico_u32(d + 32);
+		if (!count || count > 1u << p->bits)
+			count = 1u << p->bits;
+		used += (size_t)count * entry;
+	}
+	if (used > p->size || (p->size - used) / row < p->h)
+		return SIMPLEIMG_ERR_BITSTREAM;
+	pixels = d + used;
+	left = p->size - used - row * p->h;
+	/* a file may end before the mask */
+	mask = left / mask_row >= p->h ? pixels + row * p->h : NULL;
+
+	/* 32 bits without any alpha are an old icon, to which the mask applies */
+	if (p->bits == 32)
+		for (y = 0; y < p->h && !has_alpha; y++)
+			for (x = 0; x < p->w && !has_alpha; x++)
+				has_alpha = pixels[y * row + x * 4 + 3];
+
+	rc = alloc_rgb(p->w, p->h, out);
+	if (rc)
+		return rc;
+	for (y = 0; y < p->h; y++)
+	{
+		const unsigned char *s = pixels + (p->h - 1 - y) * row, *m = mask ? mask + (p->h - 1 - y) * mask_row : NULL;
+		unsigned char *t = *out + (size_t)y * p->w * 3;
+		for (x = 0; x < p->w; x++, t += 3)
+		{
+			unsigned int r, g, b, a = 255;
+			if (p->bits <= 8)
+			{
+				const unsigned int per = 8 / p->bits;
+				unsigned int i = s[x / per] >> (8 - p->bits * (x % per + 1)) & ((1u << p->bits) - 1);
+				if (i >= count)
+					i = 0;
+				b = colours[i * entry];
+				g = colours[i * entry + 1];
+				r = colours[i * entry + 2];
+			}
+			else if (p->bits == 16)
+			{
+				const unsigned int v = ico_u16(s + x * 2);
+				r = (v >> 10 & 31) * 255 / 31;
+				g = (v >> 5 & 31) * 255 / 31;
+				b = (v & 31) * 255 / 31;
+			}
+			else
+			{
+				const unsigned char *q = s + (size_t)x * (p->bits / 8);
+				b = q[0];
+				g = q[1];
+				r = q[2];
+				if (has_alpha)
+					a = q[3];
+			}
+			/* (a pixel that inverts the screen shows nothing here) */
+			if (!has_alpha && m && m[x / 8] >> (7 - x % 8) & 1)
+				a = 0;
+			t[0] = on_white(r, a);
+			t[1] = on_white(g, a);
+			t[2] = on_white(b, a);
+		}
+	}
+	return SIMPLEIMG_OK;
+}
+
+static int decode_ico(const unsigned char *data, size_t size,
+                      unsigned char **out, unsigned int *width, unsigned int *height)
+{
+	unsigned int count, i, tried;
+	int rc = SIMPLEIMG_ERR_BITSTREAM;
+	double below = 1e18;
+
+	if (size < 22 || ico_u16(data) || (ico_u16(data + 2) != 1 && ico_u16(data + 2) != 2))
+		return SIMPLEIMG_ERR_BITSTREAM;
+	count = ico_u16(data + 4);
+	if (count > (size - 6) / 16)
+		count = (unsigned int)((size - 6) / 16);
+	if (count > 256)
+		count = 256;
+
+	/* the largest picture, with the most colours; the next one if it is damaged */
+	for (tried = 0; tried < count; tried++)
+	{
+		IcoPicture best, p;
+		double top = -1;
+		memset(&best, 0, sizeof(best));
+		for (i = 0; i < count; i++)
+		{
+			const unsigned char *e = data + 6 + 16 * (size_t)i;
+			const size_t length = ico_u32(e + 8), offset = ico_u32(e + 12);
+			double rank;
+			if (offset >= size)
+				continue;
+			memset(&p, 0, sizeof(p));
+			p.data = data + offset;
+			/* (some files give a length too short for any picture) */
+			p.size = length >= 40 && length < size - offset ? length : size - offset;
+			if (!ico_look(&p))
+				continue;
+			rank = ((double)p.w * p.h * 256 + p.bits) * 256 + (255 - i);
+			if (rank > top && rank < below)
+			{
+				top = rank;
+				best = p;
+			}
+		}
+		if (top < 0)
+			break;
+		below = top;
+		if (best.head)
+			rc = ico_dib(&best, out);
+		else
+		{
+			int w, h, n;
+			unsigned char *rgba = stbi_load_from_memory(best.data, (int)best.size, &w, &h, &n, 4);
+			size_t k;
+			if (!rgba)
+				rc = SIMPLEIMG_ERR_BITSTREAM;
+			else
+			{
+				rc = alloc_rgb((unsigned int)w, (unsigned int)h, out);
+				for (k = 0; !rc && k < (size_t)w * h; k++)
+				{
+					(*out)[k * 3] = on_white(rgba[k * 4], rgba[k * 4 + 3]);
+					(*out)[k * 3 + 1] = on_white(rgba[k * 4 + 1], rgba[k * 4 + 3]);
+					(*out)[k * 3 + 2] = on_white(rgba[k * 4 + 2], rgba[k * 4 + 3]);
+				}
+				best.w = (unsigned int)w;
+				best.h = (unsigned int)h;
+				stbi_image_free(rgba);
+			}
+		}
+		if (rc == SIMPLEIMG_OK || rc == SIMPLEIMG_ERR_MEMORY)
+		{
+			*width = best.w;
+			*height = best.h;
+			return rc;
+		}
+	}
+	return rc;
+}
+
+/* ------------------------------------------------------------------------- */
 
 int simpleimg_decode(SimpleImgFormat format, const unsigned char *data, size_t size,
                      unsigned char **out, unsigned int *width, unsigned int *height)
@@ -2428,6 +2670,8 @@ int simpleimg_decode(SimpleImgFormat format, const unsigned char *data, size_t s
 		return decode_fits(data, size, out, width, height);
 	case SIMPLEIMG_DPX:
 		return decode_dpx(data, size, out, width, height);
+	case SIMPLEIMG_ICO:
+		return decode_ico(data, size, out, width, height);
 	}
 	return SIMPLEIMG_ERR_VARIANT;
 }
